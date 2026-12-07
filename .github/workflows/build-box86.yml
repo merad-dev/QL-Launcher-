@@ -1,0 +1,75 @@
+name: build-box86-wine
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-arm-linux-gnueabihf cmake python3 git debootstrap xz-utils
+
+      # ---------- 1) Box86 (ARM 32-bit, glibc) ----------
+      - name: Build box86
+        run: |
+          git clone --depth 1 https://github.com/ptitSeb/box86
+          cd box86 && mkdir build && cd build
+          cmake .. \
+            -DCMAKE_SYSTEM_NAME=Linux \
+            -DCMAKE_SYSTEM_PROCESSOR=armv7l \
+            -DCMAKE_C_COMPILER=arm-linux-gnueabihf-gcc \
+            -DCMAKE_ASM_COMPILER=arm-linux-gnueabihf-gcc \
+            -DCMAKE_C_FLAGS="-march=armv7-a -mfpu=neon-vfpv4 -mfloat-abi=hard" \
+            -DCMAKE_ASM_FLAGS="-march=armv7-a -mfpu=neon-vfpv4 -mfloat-abi=hard" \
+            -DARM_DYNAREC=ON -DNOGIT=1 -DCMAKE_BUILD_TYPE=Release
+          make -j$(nproc)
+          file box86 || true
+
+      # ---------- 2) ARM glibc libs (needed to run box86 itself) ----------
+      - name: ARM glibc runtime
+        run: |
+          sudo debootstrap --foreign --variant=minbase --arch=armhf \
+            --include=libc6,libstdc++6,libgcc-s1 \
+            jammy armroot http://ports.ubuntu.com/ubuntu-ports
+          mkdir -p out/arm
+          sudo cp -aL armroot/lib/arm-linux-gnueabihf/* out/arm/ 2>/dev/null || true
+          sudo cp -aL armroot/usr/lib/arm-linux-gnueabihf/*.so* out/arm/ 2>/dev/null || true
+          sudo chown -R $USER out
+          cp box86/build/box86 out/box86
+          arm-linux-gnueabihf-strip out/box86 || true
+          # keep only what box86 needs
+          cd out/arm
+          ls | grep -Ev '^(ld-linux-armhf\.so\.3|ld-2.*|libc[.-]|libm[.-]|libdl|libpthread|librt|libgcc_s|libstdc\+\+|libresolv|libutil|libnsl|libnss)' | xargs -r rm -rf
+          cd ../..
+          tar -C out -cJf arm-runtime.tar.xz arm box86
+
+      # ---------- 3) x86 rootfs with Wine (emulated by box86) ----------
+      - name: x86 rootfs + Wine
+        run: |
+          sudo debootstrap --variant=minbase --arch=i386 \
+            --components=main,universe \
+            jammy x86root http://archive.ubuntu.com/ubuntu
+          sudo chroot x86root apt-get update
+          sudo chroot x86root env DEBIAN_FRONTEND=noninteractive \
+            apt-get install -y --no-install-recommends wine32
+          sudo chroot x86root apt-get clean
+          sudo rm -rf x86root/var/lib/apt/lists/* x86root/var/cache/* \
+            x86root/usr/share/doc x86root/usr/share/man x86root/usr/share/locale
+          sudo tar -C x86root -cf - . | xz -9 -T0 > x86-rootfs.tar.xz
+          ls -lh *.tar.xz
+
+      # ---------- 4) Publish as Release (resumable download with wget -c) ----------
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="build-$(date +%Y%m%d-%H%M%S)"
+          gh release create "$TAG" arm-runtime.tar.xz x86-rootfs.tar.xz \
+            --repo "$GITHUB_REPOSITORY" --title "$TAG" \
+            --notes "box86 (armhf) + ARM libs + x86 rootfs with Wine"
