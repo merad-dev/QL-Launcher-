@@ -13,7 +13,8 @@ jobs:
       - name: Install tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-arm-linux-gnueabihf cmake python3 git debootstrap xz-utils
+          sudo apt-get install -y gcc-arm-linux-gnueabihf binutils-arm-linux-gnueabihf \
+            cmake python3 git debootstrap patchelf zip
 
       # ---------- 1) Box86 (ARM 32-bit, glibc) ----------
       - name: Build box86
@@ -29,27 +30,70 @@ jobs:
             -DCMAKE_ASM_FLAGS="-march=armv7-a -mfpu=neon-vfpv4 -mfloat-abi=hard" \
             -DARM_DYNAREC=ON -DNOGIT=1 -DCMAKE_BUILD_TYPE=Release
           make -j$(nproc)
-          file box86 || true
 
-      # ---------- 2) ARM glibc libs (needed to run box86 itself) ----------
-      - name: ARM glibc runtime
+      # ---------- 2) jniLibs: box86 + glibc loader + glibc libs (renamed lib*_g.so) ----------
+      - name: Pack jniLibs
         run: |
           sudo debootstrap --foreign --variant=minbase --arch=armhf \
-            --include=libc6,libstdc++6,libgcc-s1 \
+            --include=libc6,libgcc-s1 \
             jammy armroot http://ports.ubuntu.com/ubuntu-ports
-          mkdir -p out/arm
-          sudo cp -aL armroot/lib/arm-linux-gnueabihf/* out/arm/ 2>/dev/null || true
-          sudo cp -aL armroot/usr/lib/arm-linux-gnueabihf/*.so* out/arm/ 2>/dev/null || true
-          sudo chown -R $USER out
-          cp box86/build/box86 out/box86
-          arm-linux-gnueabihf-strip out/box86 || true
-          # keep only what box86 needs
-          cd out/arm
-          ls | grep -Ev '^(ld-linux-armhf\.so\.3|ld-2.*|libc[.-]|libm[.-]|libdl|libpthread|librt|libgcc_s|libstdc\+\+|libresolv|libutil|libnsl|libnss)' | xargs -r rm -rf
-          cd ../..
-          tar -C out -cJf arm-runtime.tar.xz arm box86
+          sudo chmod -R a+rX armroot
+          cat > pack.py <<'EOF'
+          import os, re, shutil, subprocess
+          root = "armroot"
+          RE = "arm-linux-gnueabihf-readelf"
 
-      # ---------- 3) x86 rootfs with Wine (emulated by box86) ----------
+          def needed(p):
+              out = subprocess.check_output([RE, "-d", p], text=True)
+              return re.findall(r"Shared library: \[(.+?)\]", out)
+
+          def resolve(p):
+              while os.path.islink(p):
+                  t = os.readlink(p)
+                  p = os.path.join(root, t.lstrip("/")) if t.startswith("/") \
+                      else os.path.join(os.path.dirname(p), t)
+              return p
+
+          def find(name):
+              for dp, dn, fn in os.walk(root):
+                  if name in fn:
+                      r = resolve(os.path.join(dp, name))
+                      if os.path.isfile(r):
+                          return r
+              return None
+
+          os.makedirs("jni", exist_ok=True)
+          shutil.copy("box86/build/box86", "jni/libbox86.so")
+          subprocess.call(["arm-linux-gnueabihf-strip", "jni/libbox86.so"])
+          shutil.copy(find("ld-linux-armhf.so.3"), "jni/libld.so")
+
+          done, todo = {}, ["jni/libbox86.so"]
+          while todo:
+              f = todo.pop()
+              for n in needed(f):
+                  if n.startswith("ld-linux"):
+                      continue
+                  if n not in done:
+                      src = find(n)
+                      if not src:
+                          print("MISSING", n)
+                          continue
+                      new = n.split(".so")[0] + "_g.so"
+                      shutil.copy(src, "jni/" + new)
+                      done[n] = new
+                      todo.append("jni/" + new)
+                  if n in done:
+                      subprocess.check_call(["patchelf", "--replace-needed", n, done[n], f])
+          print(sorted(os.listdir("jni")))
+          EOF
+          sudo python3 pack.py
+          sudo chown -R $USER jni
+          mkdir -p pkg/jniLibs/armeabi-v7a
+          cp jni/*.so pkg/jniLibs/armeabi-v7a/
+          (cd pkg && zip -r ../jniLibs.zip jniLibs)
+          ls -lh jniLibs.zip
+
+      # ---------- 3) x86 rootfs + Wine (symlinks resolved, plain zip) ----------
       - name: x86 rootfs + Wine
         run: |
           sudo debootstrap --variant=minbase --arch=i386 \
@@ -58,18 +102,25 @@ jobs:
           sudo chroot x86root apt-get update
           sudo chroot x86root env DEBIAN_FRONTEND=noninteractive \
             apt-get install -y --no-install-recommends wine32
-          sudo chroot x86root apt-get clean
-          sudo rm -rf x86root/var/lib/apt/lists/* x86root/var/cache/* \
-            x86root/usr/share/doc x86root/usr/share/man x86root/usr/share/locale
-          sudo tar -C x86root -cf - . | xz -9 -T0 > x86-rootfs.tar.xz
-          ls -lh *.tar.xz
+          mkdir x86out
+          DIRS="usr/lib usr/share/wine etc"
+          [ -L x86root/lib ] || DIRS="lib $DIRS"
+          sudo chroot x86root tar -C / -chf - \
+            --exclude='usr/lib/python3*' --exclude='usr/lib/perl*' \
+            --exclude='usr/lib/apt' --exclude='usr/lib/dpkg' \
+            --exclude='usr/lib/gcc' --exclude='usr/lib/systemd' \
+            --exclude='usr/lib/locale' --exclude='usr/lib/x86_64-linux-gnu' \
+            $DIRS | tar -x -C x86out
+          sudo chown -R $USER x86out
+          (cd x86out && zip -r -q -9 ../x86-rootfs.zip .)
+          ls -lh x86-rootfs.zip
 
-      # ---------- 4) Publish as Release (resumable download with wget -c) ----------
+      # ---------- 4) Release (resumable download with wget -c) ----------
       - name: Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="build-$(date +%Y%m%d-%H%M%S)"
-          gh release create "$TAG" arm-runtime.tar.xz x86-rootfs.tar.xz \
+          gh release create "$TAG" jniLibs.zip x86-rootfs.zip \
             --repo "$GITHUB_REPOSITORY" --title "$TAG" \
-            --notes "box86 (armhf) + ARM libs + x86 rootfs with Wine"
+            --notes "jniLibs (box86 + glibc loader) and x86 rootfs with Wine"
